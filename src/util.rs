@@ -200,7 +200,7 @@ pub(crate) async fn peer_connected(
         },
         None => handshake.await?,
     };
-    backend.peer_connected(&peer_id, raw_socket).await;
+    backend.try_peer_connected(&peer_id, raw_socket).await?;
     Ok(peer_id)
 }
 

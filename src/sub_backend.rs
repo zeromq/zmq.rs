@@ -280,13 +280,24 @@ impl SocketBackend for SubSocketBackend {
 #[async_trait]
 impl MultiPeerBackend for SubSocketBackend {
     async fn peer_connected(self: Arc<Self>, peer_id: &PeerIdentity, io: FramedIo) {
+        if let Err(error) = self.try_peer_connected(peer_id, io).await {
+            log::error!(
+                "Failed to send subscription to peer {:?}: {:?}",
+                peer_id,
+                error
+            );
+        }
+    }
+
+    async fn try_peer_connected(
+        self: Arc<Self>,
+        peer_id: &PeerIdentity,
+        io: FramedIo,
+    ) -> ZmqResult<()> {
         let (recv_queue, mut send_queue) = io.into_parts();
 
         for message in self.subscription_messages() {
-            if let Err(e) = send_queue.send(Message::Message(message)).await {
-                log::error!("Failed to send subscription to peer {:?}: {:?}", peer_id, e);
-                return;
-            }
+            send_queue.send(Message::Message(message)).await?;
         }
 
         self.peers
@@ -301,6 +312,7 @@ impl MultiPeerBackend for SubSocketBackend {
         if let Some(inner) = &self.fair_queue_inner {
             inner.lock().insert(peer_id.clone(), recv_queue);
         }
+        Ok(())
     }
 
     fn peer_disconnected(&self, peer_id: &PeerIdentity) {
@@ -351,7 +363,7 @@ pub(crate) async fn connect_with_reconnect(
             Ok((socket, resolved_endpoint, peer_id))
         })
         .await?;
-    backend.clone().peer_connected(&peer_id, socket).await;
+    backend.clone().try_peer_connected(&peer_id, socket).await?;
 
     // Emit Connected event
     if let Some(monitor) = backend.monitor().lock().as_mut() {

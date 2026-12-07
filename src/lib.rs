@@ -458,6 +458,16 @@ pub trait MultiPeerBackend: SocketBackend {
     /// Find a better way of doing this
     async fn peer_connected(self: Arc<Self>, peer_id: &PeerIdentity, io: FramedIo);
 
+    /// Initializes a peer, reporting failures before it is considered connected.
+    async fn try_peer_connected(
+        self: Arc<Self>,
+        peer_id: &PeerIdentity,
+        io: FramedIo,
+    ) -> ZmqResult<()> {
+        self.peer_connected(peer_id, io).await;
+        Ok(())
+    }
+
     fn peer_disconnected(&self, peer_id: &PeerIdentity);
 }
 
@@ -629,7 +639,7 @@ pub trait Socket: Sized + Send {
             Ok((socket, endpoint, peer_id))
         })
         .await?;
-        backend.peer_connected(&peer_id, socket).await;
+        backend.try_peer_connected(&peer_id, socket).await?;
 
         if let Some(monitor) = self.backend().monitor().lock().as_mut() {
             let _ = monitor.try_send(SocketEvent::Connected(endpoint, peer_id));

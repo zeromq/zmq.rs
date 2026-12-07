@@ -72,7 +72,7 @@ pub type RegisterDisconnectFn = Box<dyn Fn(PeerIdentity, DisconnectNotifier) + S
 ///
 /// On successful reconnection:
 /// - The handshake (greeting + ready exchange) is performed
-/// - `backend.peer_connected()` is called, which triggers subscription resync for SUB sockets
+/// - `backend.try_peer_connected()` completes subscription resync for SUB sockets
 /// - The new `peer_id` is registered for future disconnect notifications via `register_disconnect_fn`
 ///
 /// # Arguments
@@ -212,7 +212,7 @@ pub fn spawn_reconnect_task(
 /// 1. TCP/IPC connection
 /// 2. ZMTP greeting exchange
 /// 3. Ready command exchange
-/// 4. Peer registration via `backend.peer_connected()`
+/// 4. Peer registration via `backend.try_peer_connected()`
 ///
 /// Returns the new `peer_id` and resolved endpoint on success.
 async fn try_reconnect(
@@ -239,7 +239,7 @@ async fn try_reconnect(
 
     // Register the peer with the backend
     // This triggers subscription resync for SUB sockets
-    backend.peer_connected(&peer_id, raw_socket).await;
+    backend.try_peer_connected(&peer_id, raw_socket).await?;
 
     Ok((peer_id, resolved_endpoint))
 }
