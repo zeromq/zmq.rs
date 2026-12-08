@@ -246,6 +246,9 @@ async fn try_reconnect(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "ipc-transport", feature = "tokio-runtime"))]
+    mod replay;
+
     use super::*;
 
     #[test]
