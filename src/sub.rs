@@ -4,9 +4,7 @@ use crate::error::{ZmqError, ZmqResult};
 use crate::fair_queue::FairQueue;
 use crate::message::ZmqMessage;
 use crate::reconnect::ReconnectHandle;
-use crate::sub_backend::{
-    connect_with_reconnect, SocketBinds, SubSocketBackend, SubscriptionMessageType,
-};
+use crate::sub_backend::{connect_with_reconnect, SocketBinds, SubSocketBackend};
 use crate::transport::AcceptStopHandle;
 use crate::util::PeerIdentity;
 use crate::{
@@ -39,21 +37,21 @@ impl Drop for SubSocket {
 }
 
 impl SubSocket {
+    /// Subscribes to messages that start with `subscription`.
+    ///
+    /// Subscriptions are counted: a prefix that was subscribed several times
+    /// stays active until it was unsubscribed as often. A call that returns an
+    /// error or is cancelled may count too, so repeating it can add another one.
     pub async fn subscribe(&mut self, subscription: &str) -> ZmqResult<()> {
-        self.backend.remember_subscription(subscription.as_bytes());
-        self.backend
-            .broadcast_subscription(subscription.as_bytes(), SubscriptionMessageType::Subscribe)
-            .await
+        self.backend.subscribe(subscription.as_bytes()).await
     }
 
+    /// Removes one subscription made with the same `subscription` prefix.
+    ///
+    /// If a call returns an error or is cancelled, some publishers may not have
+    /// been told. Repeat it to tell them.
     pub async fn unsubscribe(&mut self, subscription: &str) -> ZmqResult<()> {
-        self.backend.forget_subscription(subscription.as_bytes());
-        self.backend
-            .broadcast_subscription(
-                subscription.as_bytes(),
-                SubscriptionMessageType::Unsubscribe,
-            )
-            .await
+        self.backend.unsubscribe(subscription.as_bytes()).await
     }
 }
 

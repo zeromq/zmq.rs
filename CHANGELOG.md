@@ -4,11 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking changes
+- SUB/XSUB now count duplicate subscriptions and PUB/XPUB no longer do, as in libzmq.
+  Upgrade both sides of a link together if a publisher can receive the same prefix
+  more than once from one peer. This includes links behind an older proxy, which can
+  repeat a subscription even if each client subscribes only once. An old subscriber or
+  proxy with a new publisher can lose messages after its first unsubscribe, and a new
+  subscriber with an old publisher can keep receiving messages after its last one.
+  Neither side is safe to upgrade first.
+
 ### Added
 - Configurable timeout for handshakes from accepted peers, defaulting to 30 seconds.
 
 ### Fixed
 - Back off after transport accept errors instead of immediately retrying in a busy loop.
+- Count duplicate SUB/XSUB subscriptions, so that one unsubscribe leaves the others in
+  place, also after a reconnect and behind an XSUB/XPUB proxy.
+- XPUB reports only the first subscribe and the last unsubscribe for a prefix, and
+  reports an unsubscribe when the last subscribed peer disconnects.
 
 ## [0.7.0] - 2026-10-27
 
