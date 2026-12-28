@@ -9,6 +9,15 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - Back off after transport accept errors instead of immediately retrying in a busy loop.
+- Fix sockets of every type hanging for good when peers connect, disconnect, or subscribe
+  at the same time (#317).
+- Keep a peer that reconnected with the same identity when its previous connection fails
+  late. Affects DEALER, ROUTER, PUSH, and PULL.
+- Do not deliver messages whose `send` was cancelled while waiting for a full peer queue.
+- Let other tasks run while a PUB socket publishes without pause.
+
+### Removed
+- The `scc` dependency.
 
 ## [0.7.0] - 2026-10-27
 
