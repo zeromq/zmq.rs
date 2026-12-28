@@ -6,14 +6,12 @@ async fn full_subscriber_drops_new_messages_without_blocking_fast_subscriber() {
     let slow_peer = PeerIdentity::new();
     let (slow_sender, mut slow_receiver) = mpsc::channel(1);
     let (fast_sender, mut fast_receiver) = mpsc::channel(1);
-    insert_test_subscriber(&backend, slow_peer.clone(), vec![vec![]], slow_sender).await;
-    insert_test_subscriber(&backend, PeerIdentity::new(), vec![vec![]], fast_sender).await;
+    insert_test_subscriber(&backend, slow_peer.clone(), vec![vec![]], slow_sender);
+    insert_test_subscriber(&backend, PeerIdentity::new(), vec![vec![]], fast_sender);
 
     let mut fast_messages = Vec::new();
     for sequence in 0..100 {
-        backend
-            .fanout_message(ZmqMessage::from(sequence.to_string()))
-            .await;
+        backend.fanout_message(&ZmqMessage::from(sequence.to_string()));
         if let Ok(Message::Message(message)) = fast_receiver.try_recv() {
             fast_messages.push(String::try_from(message).unwrap());
         }
@@ -29,7 +27,7 @@ async fn full_subscriber_drops_new_messages_without_blocking_fast_subscriber() {
     );
     // futures mpsc allows the configured buffer plus one reserved slot per sender.
     assert_eq!(slow_messages, ["0", "1"]);
-    assert!(backend.subscribers.get_sync(&slow_peer).is_some());
+    assert!(backend.subscribers.lock().contains_key(&slow_peer));
     assert_eq!(backend.subscriber_count.load(Ordering::Relaxed), 2);
 }
 
@@ -37,16 +35,16 @@ async fn full_subscriber_drops_new_messages_without_blocking_fast_subscriber() {
 async fn subscriber_resumes_in_fifo_order_after_full_queue_is_drained() {
     let backend = test_backend();
     let (sender, mut receiver) = mpsc::channel(1);
-    insert_test_subscriber(&backend, PeerIdentity::new(), vec![vec![]], sender).await;
+    insert_test_subscriber(&backend, PeerIdentity::new(), vec![vec![]], sender);
     for payload in ["first", "second", "dropped"] {
-        backend.fanout_message(ZmqMessage::from(payload)).await;
+        backend.fanout_message(&ZmqMessage::from(payload));
     }
     let mut messages = Vec::new();
     while let Ok(Message::Message(message)) = receiver.try_recv() {
         messages.push(String::try_from(message).unwrap());
     }
 
-    backend.fanout_message(ZmqMessage::from("resumed")).await;
+    backend.fanout_message(&ZmqMessage::from("resumed"));
     while let Ok(Message::Message(message)) = receiver.try_recv() {
         messages.push(String::try_from(message).unwrap());
     }

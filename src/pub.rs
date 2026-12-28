@@ -70,7 +70,7 @@ pub(crate) struct Subscriber {
 }
 
 pub(crate) struct PubSocketBackend {
-    pub(crate) subscribers: scc::HashMap<PeerIdentity, Subscriber>,
+    pub(crate) subscribers: Mutex<HashMap<PeerIdentity, Subscriber>>,
     pub(crate) subscriber_count: AtomicUsize,
     pub(crate) socket_monitor: Mutex<Option<mpsc::Sender<SocketEvent>>>,
     pub(crate) socket_options: Arc<SocketOptions>,
@@ -110,7 +110,7 @@ fn spawn_pub_fanout_queue(backend: Arc<PubSocketBackend>) -> PubFanoutQueue {
         while wake_receiver.next().await.is_some() {
             loop {
                 while let Some(message) = worker_queue.pop() {
-                    backend.fanout_message(message).await;
+                    backend.fanout_message(&message);
                     fanned_out += 1;
                     if fanned_out == FANOUT_YIELD_INTERVAL {
                         fanned_out = 0;
@@ -137,19 +137,17 @@ fn spawn_pub_fanout_queue(backend: Arc<PubSocketBackend>) -> PubFanoutQueue {
 }
 
 impl PubSocketBackend {
-    pub(crate) async fn fanout_message(&self, message: ZmqMessage) {
+    pub(crate) fn fanout_message(&self, message: &ZmqMessage) {
         let first_frame = match message.get(0) {
             Some(frame) => frame,
             None => return,
         };
 
-        let mut iter = self.subscribers.begin_async().await;
-        while let Some(mut subscriber) = iter {
+        for subscriber in self.subscribers.lock().values_mut() {
             if subscription_matches(&subscriber.subscriptions, first_frame) {
                 // Reuse the sender's parked state; a fresh clone can bypass a full queue.
-                send_to_subscriber(&mut subscriber.send_queue, &message);
+                send_to_subscriber(&mut subscriber.send_queue, message);
             }
-            iter = subscriber.next_async().await;
         }
     }
 
@@ -172,14 +170,14 @@ impl PubSocketBackend {
         match data.first() {
             Some(1) => {
                 // Subscribe
-                if let Some(mut entry) = self.subscribers.get_sync(peer_id) {
+                if let Some(entry) = self.subscribers.lock().get_mut(peer_id) {
                     entry.subscriptions.push(Vec::from(&data[1..]));
                 }
             }
             Some(0) => {
                 // Unsubscribe
                 let sub = Vec::from(&data[1..]);
-                if let Some(mut entry) = self.subscribers.get_sync(peer_id) {
+                if let Some(entry) = self.subscribers.lock().get_mut(peer_id) {
                     if let Some(index) = entry.subscriptions.iter().position(|s| s == &sub) {
                         entry.subscriptions.remove(index);
                     }
@@ -203,7 +201,7 @@ impl SocketBackend for PubSocketBackend {
     }
 
     fn shutdown(&self) {
-        self.subscribers.clear_sync();
+        self.subscribers.lock().clear();
         self.subscriber_count.store(0, Ordering::Relaxed);
     }
 
@@ -219,17 +217,14 @@ impl MultiPeerBackend for PubSocketBackend {
         // TODO provide handling for recv_queue
         let (queue_sender, queue_receiver) = mpsc::channel(PUB_SEND_QUEUE_CAPACITY);
         let (sender, stop_receiver) = oneshot::channel();
-        let old_subscriber = self
-            .subscribers
-            .upsert_async(
-                peer_id.clone(),
-                Subscriber {
-                    subscriptions: vec![],
-                    send_queue: queue_sender,
-                    _subscription_coro_stop: sender,
-                },
-            )
-            .await;
+        let old_subscriber = self.subscribers.lock().insert(
+            peer_id.clone(),
+            Subscriber {
+                subscriptions: vec![],
+                send_queue: queue_sender,
+                _subscription_coro_stop: sender,
+            },
+        );
         if old_subscriber.is_none() {
             self.subscriber_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -279,7 +274,7 @@ impl MultiPeerBackend for PubSocketBackend {
         if let Some(monitor) = self.monitor().lock().as_mut() {
             let _ = monitor.try_send(SocketEvent::Disconnected(peer_id.clone()));
         }
-        if self.subscribers.remove_sync(peer_id).is_some() {
+        if self.subscribers.lock().remove(peer_id).is_some() {
             self.subscriber_count.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -318,7 +313,7 @@ impl CaptureSocket for PubSocket {}
 impl Socket for PubSocket {
     fn with_options(options: SocketOptions) -> Self {
         let backend = Arc::new(PubSocketBackend {
-            subscribers: scc::HashMap::new(),
+            subscribers: Mutex::new(HashMap::new()),
             subscriber_count: AtomicUsize::new(0),
             socket_monitor: Mutex::new(None),
             socket_options: Arc::new(options),
@@ -360,31 +355,28 @@ mod tests {
 
     fn test_backend() -> PubSocketBackend {
         PubSocketBackend {
-            subscribers: scc::HashMap::new(),
+            subscribers: Mutex::new(HashMap::new()),
             subscriber_count: AtomicUsize::new(0),
             socket_monitor: Mutex::new(None),
             socket_options: Arc::new(SocketOptions::default()),
         }
     }
 
-    async fn insert_test_subscriber(
+    fn insert_test_subscriber(
         backend: &PubSocketBackend,
         peer_id: PeerIdentity,
         subscriptions: Vec<Vec<u8>>,
         queue_sender: PubSendQueue,
     ) {
         let (stop_sender, _stop_receiver) = oneshot::channel();
-        let old_subscriber = backend
-            .subscribers
-            .upsert_async(
-                peer_id,
-                Subscriber {
-                    subscriptions,
-                    send_queue: queue_sender,
-                    _subscription_coro_stop: stop_sender,
-                },
-            )
-            .await;
+        let old_subscriber = backend.subscribers.lock().insert(
+            peer_id,
+            Subscriber {
+                subscriptions,
+                send_queue: queue_sender,
+                _subscription_coro_stop: stop_sender,
+            },
+        );
         if old_subscriber.is_none() {
             backend.subscriber_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -488,17 +480,16 @@ mod tests {
         let (first_sender, _first_receiver) = mpsc::channel(8);
         let (second_sender, _second_receiver) = mpsc::channel(8);
 
-        insert_test_subscriber(&backend, peer_id.clone(), vec![vec![]], first_sender).await;
+        insert_test_subscriber(&backend, peer_id.clone(), vec![vec![]], first_sender);
         insert_test_subscriber(
             &backend,
             peer_id.clone(),
             vec![b"topic".to_vec()],
             second_sender,
-        )
-        .await;
+        );
 
         assert_eq!(backend.subscriber_count.load(Ordering::Relaxed), 1);
-        assert_eq!(backend.subscribers.len(), 1);
+        assert_eq!(backend.subscribers.lock().len(), 1);
     }
 
     #[async_rt::test]
@@ -506,14 +497,14 @@ mod tests {
         let backend = test_backend();
         let (sender, _receiver) = mpsc::channel(8);
 
-        insert_test_subscriber(&backend, PeerIdentity::new(), vec![vec![]], sender).await;
+        insert_test_subscriber(&backend, PeerIdentity::new(), vec![vec![]], sender);
 
         assert_eq!(backend.subscriber_count.load(Ordering::Relaxed), 1);
 
         backend.shutdown();
 
         assert_eq!(backend.subscriber_count.load(Ordering::Relaxed), 0);
-        assert!(backend.subscribers.is_empty());
+        assert!(backend.subscribers.lock().is_empty());
     }
 
     #[async_rt::test]
@@ -529,19 +520,15 @@ mod tests {
             matching_peer,
             vec![b"topic.a".to_vec()],
             matching_sender,
-        )
-        .await;
+        );
         insert_test_subscriber(
             &backend,
             non_matching_peer,
             vec![b"topic.b".to_vec()],
             non_matching_sender,
-        )
-        .await;
+        );
 
-        backend
-            .fanout_message(ZmqMessage::from(Bytes::from_static(b"topic.a payload")))
-            .await;
+        backend.fanout_message(&ZmqMessage::from(Bytes::from_static(b"topic.a payload")));
 
         let matched = matching_receiver.try_recv().expect("matching subscriber");
         let Message::Message(matched) = matched else {
@@ -563,12 +550,10 @@ mod tests {
         let (live_sender, mut live_receiver) = mpsc::channel(8);
         drop(stale_receiver);
 
-        insert_test_subscriber(&backend, stale_peer.clone(), vec![vec![]], stale_sender).await;
-        insert_test_subscriber(&backend, live_peer.clone(), vec![vec![]], live_sender).await;
+        insert_test_subscriber(&backend, stale_peer.clone(), vec![vec![]], stale_sender);
+        insert_test_subscriber(&backend, live_peer.clone(), vec![vec![]], live_sender);
 
-        backend
-            .fanout_message(ZmqMessage::from(Bytes::from_static(b"payload")))
-            .await;
+        backend.fanout_message(&ZmqMessage::from(Bytes::from_static(b"payload")));
 
         let queued = live_receiver.try_recv().expect("live subscriber message");
         let Message::Message(message) = queued else {
@@ -576,8 +561,8 @@ mod tests {
         };
         assert_eq!(message.get(0), Some(&Bytes::from_static(b"payload")));
 
-        assert!(backend.subscribers.get_sync(&stale_peer).is_some());
-        assert!(backend.subscribers.get_sync(&live_peer).is_some());
+        assert!(backend.subscribers.lock().contains_key(&stale_peer));
+        assert!(backend.subscribers.lock().contains_key(&live_peer));
         assert_eq!(backend.subscriber_count.load(Ordering::Relaxed), 2);
     }
 
@@ -592,8 +577,7 @@ mod tests {
             peer_id.clone(),
             vec![vec![]],
             queue_sender.clone(),
-        )
-        .await;
+        );
 
         let mut prefilled_count = 0;
         loop {
@@ -613,7 +597,7 @@ mod tests {
 
         send_to_subscriber(&mut queue_sender, &ZmqMessage::from("dropped payload"));
 
-        assert!(backend.subscribers.get_sync(&peer_id).is_some());
+        assert!(backend.subscribers.lock().contains_key(&peer_id));
         assert_eq!(backend.subscriber_count.load(Ordering::Relaxed), 1);
 
         let mut queued_messages = Vec::new();
@@ -645,12 +629,11 @@ mod tests {
             peer_id.clone(),
             vec![vec![]],
             queue_sender.clone(),
-        )
-        .await;
+        );
 
         send_to_subscriber(&mut queue_sender, &ZmqMessage::from("payload"));
 
-        assert!(backend.subscribers.get_sync(&peer_id).is_some());
+        assert!(backend.subscribers.lock().contains_key(&peer_id));
         assert_eq!(backend.subscriber_count.load(Ordering::Relaxed), 1);
     }
 
