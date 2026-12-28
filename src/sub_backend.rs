@@ -30,10 +30,12 @@ pub(crate) enum SubscriptionMessageType {
     Subscribe = 1,
 }
 
+type SubSendQueue = Arc<AsyncMutex<Pin<Box<ZmqFramedWrite>>>>;
+
 /// A connected peer for SUB/XSUB sockets, holding only the send half
 /// of the framed I/O since receiving is handled through the fair queue.
 pub(crate) struct SubPeer {
-    pub(crate) send_queue: Arc<AsyncMutex<Pin<Box<ZmqFramedWrite>>>>,
+    pub(crate) send_queue: SubSendQueue,
 }
 
 /// Shared backend for [`SubSocket`](crate::SubSocket) and [`XSubSocket`](crate::XSubSocket).
@@ -42,7 +44,7 @@ pub(crate) struct SubPeer {
 /// When a new peer connects, all current subscriptions are automatically
 /// re-sent to ensure the peer receives the full subscription set.
 pub(crate) struct SubSocketBackend {
-    pub(crate) peers: scc::HashMap<PeerIdentity, SubPeer>,
+    peers: Mutex<HashMap<PeerIdentity, SubPeer>>,
     fair_queue_inner: Option<Arc<Mutex<QueueInner<ZmqFramedRead, PeerIdentity>>>>,
     socket_type: SocketType,
     socket_options: Arc<SocketOptions>,
@@ -59,7 +61,7 @@ impl SubSocketBackend {
         options: SocketOptions,
     ) -> Self {
         Self {
-            peers: scc::HashMap::new(),
+            peers: Mutex::new(HashMap::new()),
             fair_queue_inner,
             socket_type,
             socket_options: Arc::new(options),
@@ -156,15 +158,8 @@ impl SubSocketBackend {
             return Ok(());
         }
 
-        let mut targets = Vec::new();
-        let mut iter = self.peers.begin_async().await;
-        while let Some(peer) = iter {
-            targets.push((peer.key().clone(), peer.send_queue.clone()));
-            iter = peer.next_async().await;
-        }
-
         let mut dead_peers = Vec::new();
-        for (peer_id, send_queue) in targets {
+        for (peer_id, send_queue) in self.send_queues() {
             let res = send_queue
                 .lock()
                 .await
@@ -194,6 +189,14 @@ impl SubSocketBackend {
         Ok(())
     }
 
+    fn send_queues(&self) -> Vec<(PeerIdentity, SubSendQueue)> {
+        self.peers
+            .lock()
+            .iter()
+            .map(|(peer_id, peer)| (peer_id.clone(), peer.send_queue.clone()))
+            .collect()
+    }
+
     /// Collect all current subscriptions as ZMTP subscribe messages,
     /// ready to be sent to a newly connected peer.
     fn subscription_messages(&self) -> Vec<ZmqMessage> {
@@ -208,16 +211,9 @@ impl SubSocketBackend {
 
     /// Reliably send a message to every connected peer using async send.
     async fn broadcast_control_message(&self, message: ZmqMessage) -> ZmqResult<()> {
-        let mut targets = Vec::new();
-        let mut iter = self.peers.begin_async().await;
-        while let Some(peer) = iter {
-            targets.push((peer.key().clone(), peer.send_queue.clone()));
-            iter = peer.next_async().await;
-        }
-
         let mut dead_peers = Vec::new();
         let mut first_error = None;
-        for (peer_id, send_queue) in targets {
+        for (peer_id, send_queue) in self.send_queues() {
             let result = send_queue
                 .lock()
                 .await
@@ -264,7 +260,7 @@ impl SocketBackend for SubSocketBackend {
     }
 
     fn shutdown(&self) {
-        self.peers.clear_sync();
+        self.peers.lock().clear();
         // Clear fair_queue streams to ensure TCP connections are closed
         // even when reconnect tasks still hold Arc references to the backend
         if let Some(inner) = &self.fair_queue_inner {
@@ -300,14 +296,12 @@ impl MultiPeerBackend for SubSocketBackend {
             send_queue.send(Message::Message(message)).await?;
         }
 
-        self.peers
-            .upsert_async(
-                peer_id.clone(),
-                SubPeer {
-                    send_queue: Arc::new(AsyncMutex::new(Box::pin(send_queue))),
-                },
-            )
-            .await;
+        self.peers.lock().insert(
+            peer_id.clone(),
+            SubPeer {
+                send_queue: Arc::new(AsyncMutex::new(Box::pin(send_queue))),
+            },
+        );
 
         if let Some(inner) = &self.fair_queue_inner {
             inner.lock().insert(peer_id.clone(), recv_queue);
@@ -320,7 +314,7 @@ impl MultiPeerBackend for SubSocketBackend {
             let _ = monitor.try_send(SocketEvent::Disconnected(peer_id.clone()));
         }
 
-        self.peers.remove_sync(peer_id);
+        self.peers.lock().remove(peer_id);
         if let Some(inner) = &self.fair_queue_inner {
             inner.lock().remove(peer_id);
         }
