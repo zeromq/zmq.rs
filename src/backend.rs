@@ -12,6 +12,7 @@ use crossbeam_queue::SegQueue;
 use futures::channel::mpsc;
 use futures::SinkExt;
 use parking_lot::Mutex;
+use scc::hash_map::OccupiedEntry;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -133,7 +134,10 @@ impl GenericSocketBackend {
                 },
             };
             let send_result = match self.peers.get_async(&next_peer_id).await {
-                Some(mut peer) => send_to_peer_queue(&mut peer.send_queue, message).await,
+                Some(mut peer) => {
+                    self.cache_single_peer(&peer);
+                    send_to_peer_queue(&mut peer.send_queue, message).await
+                }
                 None => continue,
             };
             return match send_result {
@@ -163,7 +167,10 @@ impl GenericSocketBackend {
         };
 
         let send_result = match self.peers.get_async(peer_id).await {
-            Some(mut peer) => send_to_peer_queue(&mut peer.send_queue, message).await,
+            Some(mut peer) => {
+                self.cache_single_peer(&peer);
+                send_to_peer_queue(&mut peer.send_queue, message).await
+            }
             None => return Err(ZmqError::Other("Destination client not found by identity")),
         };
         match send_result {
@@ -231,19 +238,32 @@ impl GenericSocketBackend {
         }
     }
 
-    fn refresh_single_peer_cache(&self) {
-        let peer_count = self.peers.len();
-        self.peer_count.store(peer_count, Ordering::Release);
-
+    /// Caches the peer that a send has just looked up, if it is the only one.
+    ///
+    /// The peer cannot be removed or replaced while its entry is held, so the reset
+    /// that follows such a change always comes later and leaves no stale peer behind.
+    fn cache_single_peer(&self, peer: &OccupiedEntry<'_, PeerIdentity, Peer>) {
+        if self.peer_count.load(Ordering::Acquire) != 1 {
+            return;
+        }
         let mut single_peer = self.single_peer.lock();
-        if peer_count == 1 {
-            *single_peer = self.peers.begin_sync().map(|peer| SinglePeer {
+        // Check again: another peer may have connected before the lock was taken.
+        if self.peer_count.load(Ordering::Acquire) == 1 {
+            *single_peer = Some(SinglePeer {
                 peer_id: peer.key().clone(),
                 send_queue: peer.send_queue.clone(),
             });
-        } else {
-            *single_peer = None;
         }
+    }
+
+    /// Empties the single-peer cache. Must run after every change to `peers`.
+    ///
+    /// The next send fills the cache. Looking the peer up here would block this thread
+    /// on a bucket of `peers` that may belong to a task only this thread can run.
+    fn reset_single_peer_cache(&self) {
+        let mut single_peer = self.single_peer.lock();
+        self.peer_count.store(self.peers.len(), Ordering::Release);
+        *single_peer = None;
     }
 }
 
@@ -296,7 +316,7 @@ impl MultiPeerBackend for GenericSocketBackend {
                 },
             )
             .await;
-        self.refresh_single_peer_cache();
+        self.reset_single_peer_cache();
         let writer_backend = self.clone();
         let writer_peer_id = peer_id.clone();
         async_rt::task::spawn(async move {
@@ -320,7 +340,7 @@ impl MultiPeerBackend for GenericSocketBackend {
 
     fn peer_disconnected(&self, peer_id: &PeerIdentity) {
         let peer_removed = self.peers.remove_sync(peer_id).is_some();
-        self.refresh_single_peer_cache();
+        self.reset_single_peer_cache();
         match &self.fair_queue_inner {
             None => {}
             Some(inner) => {
@@ -371,17 +391,39 @@ mod tests {
             .peers
             .upsert_async(peer_id.clone(), Peer { send_queue })
             .await;
-        backend.refresh_single_peer_cache();
+        backend.reset_single_peer_cache();
         backend.round_robin.push(peer_id.clone());
         (peer_id, recv_queue)
+    }
+
+    async fn fill_single_peer_cache(backend: &GenericSocketBackend, peer_id: &PeerIdentity) {
+        backend.cache_single_peer(&backend.peers.get_async(peer_id).await.expect("peer"));
+    }
+
+    /// Runs `test` on a thread of its own, so that blocking the runtime thread fails the
+    /// test instead of hanging it.
+    #[cfg(feature = "tokio-runtime")]
+    fn assert_does_not_block(test: impl std::future::Future<Output = ()> + Send + 'static) {
+        let (finished, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(test);
+            let _ = finished.send(());
+        });
+        result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("test panicked or blocked the runtime thread");
     }
 
     #[crate::async_rt::test]
     async fn test_send_round_robin_uses_single_peer_cache() {
         let backend =
             GenericSocketBackend::with_options(None, SocketType::PUSH, SocketOptions::default());
-        let (_peer_id, mut recv_queue) =
+        let (peer_id, mut recv_queue) =
             insert_peer(&backend, "peer-a".parse().expect("peer id")).await;
+        fill_single_peer_cache(&backend, &peer_id).await;
 
         assert_eq!(1, backend.peer_count.load(Ordering::Acquire));
         assert!(backend.single_peer.lock().is_some());
@@ -396,11 +438,38 @@ mod tests {
     }
 
     #[crate::async_rt::test]
+    async fn test_sends_fill_single_peer_cache_after_peer_changes() {
+        let backend =
+            GenericSocketBackend::with_options(None, SocketType::PUSH, SocketOptions::default());
+        let message = || message_with_frame(b"payload");
+
+        let (first_peer_id, _first_recv_queue) =
+            insert_peer(&backend, "peer-a".parse().expect("peer id")).await;
+        backend.send_round_robin(message()).await.expect("send");
+        assert!(backend.single_peer.lock().is_some());
+
+        let (second_peer_id, _second_recv_queue) =
+            insert_peer(&backend, "peer-b".parse().expect("peer id")).await;
+        assert!(backend.single_peer.lock().is_none());
+        backend.send_round_robin(message()).await.expect("send");
+        assert!(backend.single_peer.lock().is_none());
+
+        backend.peer_disconnected(&first_peer_id);
+        backend
+            .send_to_peer(&second_peer_id, message())
+            .await
+            .expect("send");
+        let cached_peer = backend.single_peer.lock().clone();
+        assert_eq!(Some(second_peer_id), cached_peer.map(|peer| peer.peer_id));
+    }
+
+    #[crate::async_rt::test]
     async fn test_send_to_peer_uses_single_peer_cache_for_matching_identity() {
         let backend =
             GenericSocketBackend::with_options(None, SocketType::ROUTER, SocketOptions::default());
         let (peer_id, mut recv_queue) =
             insert_peer(&backend, "router-peer".parse().expect("peer id")).await;
+        fill_single_peer_cache(&backend, &peer_id).await;
 
         assert_eq!(
             Some(peer_id.clone()),
@@ -455,7 +524,8 @@ mod tests {
             .peers
             .upsert_async(peer_id.clone(), Peer { send_queue })
             .await;
-        backend.refresh_single_peer_cache();
+        backend.reset_single_peer_cache();
+        fill_single_peer_cache(&backend, &peer_id).await;
         backend.round_robin.push(peer_id.clone());
 
         let send_future = backend.send_round_robin(message_with_frame(b"after-full"));
@@ -486,7 +556,8 @@ mod tests {
             .peers
             .upsert_async(peer_id.clone(), Peer { send_queue })
             .await;
-        backend.refresh_single_peer_cache();
+        backend.reset_single_peer_cache();
+        fill_single_peer_cache(&backend, &peer_id).await;
         backend.round_robin.push(peer_id.clone());
 
         let error = backend
@@ -519,5 +590,48 @@ mod tests {
 
         backend.peer_disconnected(&peer_id);
         assert!(monitor_receiver.try_recv().is_err());
+    }
+
+    /// Peers that finish their handshakes together queue for the same bucket of `peers`.
+    /// When the first one is registered, the bucket already belongs to the second one,
+    /// which has not run yet.
+    #[cfg(feature = "tokio-runtime")]
+    #[test]
+    fn test_peer_connected_does_not_wait_for_another_connecting_peer() {
+        assert_does_not_block(async {
+            let backend = Arc::new(GenericSocketBackend::with_options(
+                None,
+                SocketType::PUSH,
+                SocketOptions::default(),
+            ));
+            let held_bucket = backend
+                .peers
+                .entry_async("held".parse().expect("peer id"))
+                .await;
+            let bucket_index = backend.peers.bucket_index(held_bucket.key());
+            let connects = (0..)
+                .map(|i| format!("peer-{i}").parse().expect("peer id"))
+                .filter(|peer_id| backend.peers.bucket_index(peer_id) == bucket_index)
+                .take(2)
+                .map(|peer_id: PeerIdentity| {
+                    let backend = backend.clone();
+                    async move {
+                        let io = FramedIo::new(
+                            Box::new(futures::io::empty()),
+                            Box::new(futures::io::sink()),
+                            backend.socket_options().clone(),
+                        );
+                        backend.peer_connected(&peer_id, io).await;
+                    }
+                });
+            let mut connects = futures::future::join_all(connects);
+
+            // Both peers now wait for the bucket, and dropping it hands it to the first.
+            assert!(futures::poll!(&mut connects).is_pending());
+            drop(held_bucket);
+            connects.await;
+
+            assert_eq!(2, backend.peers.len());
+        });
     }
 }
