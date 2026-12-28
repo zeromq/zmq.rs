@@ -28,7 +28,7 @@ pub(crate) struct XPubSubscriber {
 }
 
 pub(crate) struct XPubSocketBackend {
-    subscribers: scc::HashMap<PeerIdentity, XPubSubscriber>,
+    subscribers: Mutex<HashMap<PeerIdentity, XPubSubscriber>>,
     fair_queue_inner: Arc<Mutex<QueueInner<ZmqFramedRead, PeerIdentity>>>,
     socket_monitor: Mutex<Option<mpsc::Sender<SocketEvent>>>,
     socket_options: Arc<SocketOptions>,
@@ -53,14 +53,14 @@ impl XPubSocketBackend {
         match data.first() {
             Some(1) => {
                 // Subscribe
-                if let Some(mut entry) = self.subscribers.get_sync(peer_id) {
+                if let Some(entry) = self.subscribers.lock().get_mut(peer_id) {
                     entry.subscriptions.push(Vec::from(&data[1..]));
                 }
             }
             Some(0) => {
                 // Unsubscribe
                 let sub = Vec::from(&data[1..]);
-                if let Some(mut entry) = self.subscribers.get_sync(peer_id) {
+                if let Some(entry) = self.subscribers.lock().get_mut(peer_id) {
                     if let Some(index) = entry.subscriptions.iter().position(|s| s == &sub) {
                         entry.subscriptions.remove(index);
                     }
@@ -81,7 +81,7 @@ impl SocketBackend for XPubSocketBackend {
     }
 
     fn shutdown(&self) {
-        self.subscribers.clear_sync();
+        self.subscribers.lock().clear();
     }
 
     fn monitor(&self) -> &Mutex<Option<mpsc::Sender<SocketEvent>>> {
@@ -94,15 +94,13 @@ impl MultiPeerBackend for XPubSocketBackend {
     async fn peer_connected(self: Arc<Self>, peer_id: &PeerIdentity, io: FramedIo) {
         let (recv_queue, send_queue) = io.into_parts();
 
-        self.subscribers
-            .upsert_async(
-                peer_id.clone(),
-                XPubSubscriber {
-                    subscriptions: vec![],
-                    send_queue: Arc::new(AsyncMutex::new(Box::pin(send_queue))),
-                },
-            )
-            .await;
+        self.subscribers.lock().insert(
+            peer_id.clone(),
+            XPubSubscriber {
+                subscriptions: vec![],
+                send_queue: Arc::new(AsyncMutex::new(Box::pin(send_queue))),
+            },
+        );
 
         self.fair_queue_inner
             .lock()
@@ -111,7 +109,7 @@ impl MultiPeerBackend for XPubSocketBackend {
 
     fn peer_disconnected(&self, peer_id: &PeerIdentity) {
         log::info!("Client disconnected {:?}", peer_id);
-        self.subscribers.remove_sync(peer_id);
+        self.subscribers.lock().remove(peer_id);
         self.fair_queue_inner.lock().remove(peer_id);
     }
 }
@@ -136,15 +134,13 @@ impl SocketSend for XPubSocket {
             None => return Ok(()), // Empty message, nothing to publish
         };
         let mut targets = Vec::new();
-        let mut iter = self.backend.subscribers.begin_async().await;
-        while let Some(subscriber) = iter {
+        for (peer_id, subscriber) in self.backend.subscribers.lock().iter() {
             if subscriber.subscriptions.iter().any(|sub_filter| {
                 sub_filter.len() <= first_frame.len()
                     && sub_filter.as_slice() == &first_frame[0..sub_filter.len()]
             }) {
-                targets.push((subscriber.key().clone(), subscriber.send_queue.clone()));
+                targets.push((peer_id.clone(), subscriber.send_queue.clone()));
             }
-            iter = subscriber.next_async().await;
         }
 
         let mut dead_peers = Vec::new();
@@ -211,7 +207,7 @@ impl Socket for XPubSocket {
     fn with_options(options: SocketOptions) -> Self {
         let mut fair_queue = FairQueue::new(true);
         let backend = Arc::new(XPubSocketBackend {
-            subscribers: scc::HashMap::new(),
+            subscribers: Mutex::new(HashMap::new()),
             fair_queue_inner: fair_queue.inner(),
             socket_monitor: Mutex::new(None),
             socket_options: Arc::new(options),
