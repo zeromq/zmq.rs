@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const PUB_SEND_QUEUE_CAPACITY: usize = 100_000;
+/// A publisher that never pauses would otherwise keep the fanout task running and
+/// starve the tasks queued behind it on the same runtime worker.
+const FANOUT_YIELD_INTERVAL: usize = 128;
 type PubSendQueue = mpsc::Sender<Message>;
 
 fn subscription_matches(subscriptions: &[Vec<u8>], first_frame: &Bytes) -> bool {
@@ -103,10 +106,16 @@ fn spawn_pub_fanout_queue(backend: Arc<PubSocketBackend>) -> PubFanoutQueue {
     let worker_pending = wake_pending.clone();
 
     async_rt::task::spawn(async move {
+        let mut fanned_out = 0;
         while wake_receiver.next().await.is_some() {
             loop {
                 while let Some(message) = worker_queue.pop() {
                     backend.fanout_message(message).await;
+                    fanned_out += 1;
+                    if fanned_out == FANOUT_YIELD_INTERVAL {
+                        fanned_out = 0;
+                        async_rt::task::yield_now().await;
+                    }
                 }
 
                 worker_pending.store(false, Ordering::Release);
@@ -441,6 +450,23 @@ mod tests {
             queued_frame(fanout_queue.queue.pop().expect("queued message")),
             Bytes::from_static(b"second")
         );
+    }
+
+    /// `tokio::test` runs one task at a time, so the test sees the queue as the fanout
+    /// task left it when it yielded.
+    #[cfg(feature = "tokio-runtime")]
+    #[async_rt::test]
+    async fn test_fanout_lets_other_tasks_run_before_a_long_queue_is_drained() {
+        let fanout_queue = spawn_pub_fanout_queue(Arc::new(test_backend()));
+        for _ in 0..2 * FANOUT_YIELD_INTERVAL {
+            fanout_queue
+                .publish(ZmqMessage::from("payload"))
+                .expect("publish");
+        }
+
+        async_rt::task::yield_now().await;
+
+        assert_eq!(fanout_queue.queue.len(), FANOUT_YIELD_INTERVAL);
     }
 
     #[async_rt::test]
