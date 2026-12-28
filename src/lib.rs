@@ -36,7 +36,7 @@ pub mod __bench {
     //! DO NOT USE! PRIVATE IMPLEMENTATION, EXPOSED ONLY FOR BENCHMARKS.
     pub use super::codec::{CodecError, Message, ZmqCodec, ZmqFramedRead};
 
-    use super::backend::{GenericSocketBackend, Peer};
+    use super::backend::GenericSocketBackend;
     use super::codec::ZmqFramedWrite;
     use super::r#pub::{PubSocketBackend, Subscriber};
     use super::util::PeerIdentity;
@@ -70,11 +70,7 @@ pub mod __bench {
                     .parse()
                     .expect("valid peer identity");
                 let (send_queue, recv_queue) = mpsc::channel(queue_capacity);
-                backend
-                    .peers
-                    .upsert_async(peer_id.clone(), Peer { send_queue })
-                    .await;
-                backend.round_robin.push(peer_id);
+                backend.insert_peer(peer_id, send_queue);
                 receivers.push(recv_queue);
             }
 
