@@ -18,7 +18,7 @@ use futures::lock::Mutex as AsyncMutex;
 use futures::SinkExt;
 use parking_lot::Mutex;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -49,7 +49,8 @@ pub(crate) struct SubSocketBackend {
     socket_type: SocketType,
     socket_options: Arc<SocketOptions>,
     pub(crate) socket_monitor: Mutex<Option<mpsc::Sender<SocketEvent>>>,
-    subs: Mutex<HashSet<Vec<u8>>>,
+    /// How many times each prefix is currently subscribed.
+    subs: Mutex<HashMap<Vec<u8>, usize>>,
     /// Notifiers for reconnection tasks - keyed by `peer_id`
     disconnect_notifiers: Mutex<HashMap<PeerIdentity, DisconnectNotifier>>,
 }
@@ -66,7 +67,7 @@ impl SubSocketBackend {
             socket_type,
             socket_options: Arc::new(options),
             socket_monitor: Mutex::new(None),
-            subs: Mutex::new(HashSet::new()),
+            subs: Mutex::new(HashMap::new()),
             disconnect_notifiers: Mutex::new(HashMap::new()),
         }
     }
@@ -82,40 +83,66 @@ impl SubSocketBackend {
     }
 
     /// Track a subscription locally so it can be re-sent on reconnection.
-    pub(crate) fn remember_subscription(&self, subscription: &[u8]) {
-        self.subs.lock().insert(subscription.to_vec());
+    fn remember_subscription(&self, subscription: &[u8]) {
+        *self.subs.lock().entry(subscription.to_vec()).or_insert(0) += 1;
     }
 
-    /// Remove a subscription from local tracking.
-    pub(crate) fn forget_subscription(&self, subscription: &[u8]) {
-        self.subs.lock().remove(subscription);
-    }
-
-    /// Parse a ZMTP subscription message and update local subscription state.
+    /// Remove one subscription from local tracking.
     ///
-    /// Returns `true` if the message was a valid subscription/unsubscription
-    /// frame (single frame, first byte 0x01 for subscribe or 0x00 for
-    /// unsubscribe, remainder is the subscription prefix).
-    /// Returns `false` for any other message, which should be treated as
-    /// an application-level message.
-    pub(crate) fn apply_subscription_message(&self, message: &ZmqMessage) -> bool {
-        let Some(frame) = message.get(0) else {
-            return false;
-        };
-        if message.len() != 1 || frame.is_empty() {
-            return false;
+    /// Returns `true` if others remain for the same prefix.
+    fn forget_subscription(&self, subscription: &[u8]) -> bool {
+        let mut subs = self.subs.lock();
+        match subs.get_mut(subscription) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                true
+            }
+            _ => {
+                subs.remove(subscription);
+                false
+            }
         }
+    }
 
-        match frame[0] {
-            1 => {
-                self.remember_subscription(&frame[1..]);
-                true
-            }
-            0 => {
-                self.forget_subscription(&frame[1..]);
-                true
-            }
-            _ => false,
+    /// Add one subscription and send it to all peers.
+    ///
+    /// Like libzmq, this also sends duplicates: publishers ignore them, but
+    /// they are visible to an XPUB peer that uses `ZMQ_XPUB_VERBOSE`.
+    pub(crate) async fn subscribe(&self, subscription: &[u8]) -> ZmqResult<()> {
+        self.remember_subscription(subscription);
+        self.broadcast_subscription(subscription, SubscriptionMessageType::Subscribe)
+            .await
+    }
+
+    /// Remove one subscription, and tell all peers unless others remain for
+    /// this prefix. Publishers do not count duplicates, so an unsubscribe
+    /// message would end those as well.
+    ///
+    /// It is also sent if there was no subscription, so that a call can be
+    /// repeated if it failed, was cancelled or missed a connecting peer.
+    pub(crate) async fn unsubscribe(&self, subscription: &[u8]) -> ZmqResult<()> {
+        if self.forget_subscription(subscription) {
+            return Ok(());
+        }
+        self.broadcast_subscription(subscription, SubscriptionMessageType::Unsubscribe)
+            .await
+    }
+
+    /// Parse a ZMTP subscription message: a single frame with first byte 0x01
+    /// for subscribe or 0x00 for unsubscribe, followed by the prefix.
+    ///
+    /// Returns `None` for any other message, which should be treated as an
+    /// application-level message.
+    pub(crate) fn parse_subscription_message(
+        message: &ZmqMessage,
+    ) -> Option<(SubscriptionMessageType, &[u8])> {
+        if message.len() != 1 {
+            return None;
+        }
+        match message.get(0)?.split_first()? {
+            (1, prefix) => Some((SubscriptionMessageType::Subscribe, prefix)),
+            (0, prefix) => Some((SubscriptionMessageType::Unsubscribe, prefix)),
+            _ => None,
         }
     }
 
@@ -202,7 +229,7 @@ impl SubSocketBackend {
     fn subscription_messages(&self) -> Vec<ZmqMessage> {
         self.subs
             .lock()
-            .iter()
+            .keys()
             .map(|subscription| {
                 Self::create_subs_message(subscription, SubscriptionMessageType::Subscribe)
             })
@@ -385,3 +412,128 @@ pub(crate) async fn connect_with_reconnect(
 
 /// Type alias for the bind map shared by SUB and XSUB sockets.
 pub(crate) type SocketBinds = HashMap<Endpoint, AcceptStopHandle>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::async_rt;
+    use futures::{AsyncWrite, FutureExt};
+    use std::io;
+    use std::task::{Context, Poll};
+
+    /// A connection whose next write can be made to fail or to wait.
+    #[derive(Clone, Default)]
+    struct Connection(Arc<Mutex<ConnectionState>>);
+
+    #[derive(Default)]
+    struct ConnectionState {
+        written: Vec<u8>,
+        fail_once: bool,
+        wait_once: bool,
+    }
+
+    impl AsyncWrite for Connection {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock();
+            if std::mem::take(&mut state.wait_once) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if std::mem::take(&mut state.fail_once) {
+                return Poll::Ready(Err(ErrorKind::TimedOut.into()));
+            }
+            state.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Connection {
+        async fn connect(&self, backend: &Arc<SubSocketBackend>) {
+            let io = FramedIo::new(
+                Box::new(futures::io::empty()),
+                Box::new(self.clone()),
+                backend.socket_options().clone(),
+            );
+            let peer_id = PeerIdentity::new();
+            backend
+                .clone()
+                .try_peer_connected(&peer_id, io)
+                .await
+                .unwrap();
+        }
+
+        fn is_unsubscribed(&self) -> bool {
+            self.0.lock().written.ends_with(b"\x00\x02\x00A")
+        }
+    }
+
+    fn test_backend() -> Arc<SubSocketBackend> {
+        Arc::new(SubSocketBackend::with_options(
+            None,
+            SocketType::SUB,
+            SocketOptions::default(),
+        ))
+    }
+
+    #[async_rt::test]
+    async fn test_unsubscribe_can_be_repeated_after_an_error() {
+        let backend = test_backend();
+        let (healthy, failing) = (Connection::default(), Connection::default());
+        healthy.connect(&backend).await;
+        failing.connect(&backend).await;
+        backend.subscribe(b"A").await.unwrap();
+
+        failing.0.lock().fail_once = true;
+        assert!(backend.unsubscribe(b"A").await.is_err());
+        assert!(healthy.is_unsubscribed());
+        assert!(!failing.is_unsubscribed());
+
+        backend.unsubscribe(b"A").await.unwrap();
+        assert!(failing.is_unsubscribed());
+    }
+
+    #[async_rt::test]
+    async fn test_unsubscribe_can_be_repeated_after_cancellation() {
+        let backend = test_backend();
+        let connection = Connection::default();
+        connection.connect(&backend).await;
+        backend.subscribe(b"A").await.unwrap();
+
+        connection.0.lock().wait_once = true;
+        assert!(backend.unsubscribe(b"A").now_or_never().is_none());
+        assert!(!connection.is_unsubscribed());
+
+        backend.unsubscribe(b"A").await.unwrap();
+        assert!(connection.is_unsubscribed());
+    }
+
+    #[async_rt::test]
+    async fn test_unsubscribe_can_be_repeated_after_a_peer_missed_it() {
+        let backend = test_backend();
+        backend.subscribe(b"A").await.unwrap();
+
+        // The peer is not registered yet while its subscriptions are sent.
+        let connection = Connection::default();
+        connection.0.lock().wait_once = true;
+        let mut connecting = Box::pin(connection.connect(&backend));
+        assert!(connecting.as_mut().now_or_never().is_none());
+        backend.unsubscribe(b"A").await.unwrap();
+        connecting.await;
+        assert!(!connection.is_unsubscribed());
+
+        backend.unsubscribe(b"A").await.unwrap();
+        assert!(connection.is_unsubscribed());
+    }
+}

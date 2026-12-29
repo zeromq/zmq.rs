@@ -38,21 +38,21 @@ impl Drop for XSubSocket {
 }
 
 impl XSubSocket {
+    /// Subscribes to messages that start with `subscription`.
+    ///
+    /// Subscriptions are counted: a prefix that was subscribed several times
+    /// stays active until it was unsubscribed as often. A call that returns an
+    /// error or is cancelled may count too, so repeating it can add another one.
     pub async fn subscribe(&mut self, subscription: &str) -> ZmqResult<()> {
-        self.backend.remember_subscription(subscription.as_bytes());
-        self.backend
-            .broadcast_subscription(subscription.as_bytes(), SubscriptionMessageType::Subscribe)
-            .await
+        self.backend.subscribe(subscription.as_bytes()).await
     }
 
+    /// Removes one subscription made with the same `subscription` prefix.
+    ///
+    /// If a call returns an error or is cancelled, some publishers may not have
+    /// been told. Repeat it to tell them.
     pub async fn unsubscribe(&mut self, subscription: &str) -> ZmqResult<()> {
-        self.backend.forget_subscription(subscription.as_bytes());
-        self.backend
-            .broadcast_subscription(
-                subscription.as_bytes(),
-                SubscriptionMessageType::Unsubscribe,
-            )
-            .await
+        self.backend.unsubscribe(subscription.as_bytes()).await
     }
 }
 
@@ -134,13 +134,17 @@ impl SocketRecv for XSubSocket {
 #[async_trait]
 impl SocketSend for XSubSocket {
     async fn send(&mut self, message: crate::ZmqMessage) -> ZmqResult<()> {
-        // If the message is a subscription frame (0x01/0x00 prefix), update
-        // local state and send it reliably to all upstream peers.
-        // Otherwise, treat it as a normal application message and fanout.
-        if self.backend.apply_subscription_message(&message) {
-            self.backend.broadcast_message_reliably(message).await
-        } else {
-            self.backend.fanout_message(message).await
+        // A subscription frame (0x01/0x00 prefix) is the same as a call to
+        // subscribe/unsubscribe. Everything else is a normal application
+        // message and goes to all peers.
+        match SubSocketBackend::parse_subscription_message(&message) {
+            Some((SubscriptionMessageType::Subscribe, prefix)) => {
+                self.backend.subscribe(prefix).await
+            }
+            Some((SubscriptionMessageType::Unsubscribe, prefix)) => {
+                self.backend.unsubscribe(prefix).await
+            }
+            None => self.backend.fanout_message(message).await,
         }
     }
 }

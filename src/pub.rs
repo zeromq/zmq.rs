@@ -64,6 +64,8 @@ fn send_to_subscriber(send_queue: &mut PubSendQueue, message: &ZmqMessage) {
 }
 
 pub(crate) struct Subscriber {
+    /// Sorted and without duplicates: subscribers count their duplicates
+    /// themselves and send a single unsubscribe message for the last one.
     pub(crate) subscriptions: Vec<Vec<u8>>,
     pub(crate) send_queue: PubSendQueue,
     pub(crate) _subscription_coro_stop: oneshot::Sender<()>,
@@ -170,15 +172,18 @@ impl PubSocketBackend {
         match data.first() {
             Some(1) => {
                 // Subscribe
+                let sub = Vec::from(&data[1..]);
                 if let Some(entry) = self.subscribers.lock().get_mut(peer_id) {
-                    entry.subscriptions.push(Vec::from(&data[1..]));
+                    if let Err(index) = entry.subscriptions.binary_search(&sub) {
+                        entry.subscriptions.insert(index, sub);
+                    }
                 }
             }
             Some(0) => {
                 // Unsubscribe
                 let sub = Vec::from(&data[1..]);
                 if let Some(entry) = self.subscribers.lock().get_mut(peer_id) {
-                    if let Some(index) = entry.subscriptions.iter().position(|s| s == &sub) {
+                    if let Ok(index) = entry.subscriptions.binary_search(&sub) {
                         entry.subscriptions.remove(index);
                     }
                 }

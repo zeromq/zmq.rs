@@ -4,11 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking changes
+- SUB/XSUB now count duplicate subscriptions. PUB/XPUB keep one subscription
+  per peer and prefix. When upgrading in stages, upgrade subscribers first,
+  then proxies from subscribers toward publishers, then publishers. A new
+  subscriber may receive extra messages from an old publisher after its last
+  unsubscribe. An old subscriber can lose messages from a new publisher after
+  just one unsubscribe, even when another subscription remains.
+- XPUB reports each peer's subscription changes once per prefix, including an
+  unsubscribe for every remaining prefix when a peer disconnects. Applications
+  that need to detect the last unsubscribe should count subscribes and
+  unsubscribes per prefix and act when the count reaches zero.
+
 ### Added
 - Configurable timeout for handshakes from accepted peers, defaulting to 30 seconds.
 
 ### Fixed
 - Back off after transport accept errors instead of immediately retrying in a busy loop.
+- Count duplicate SUB/XSUB subscriptions, so that one unsubscribe leaves the others in
+  place, also after a reconnect and behind an XSUB/XPUB proxy.
 - Fix sockets of every type hanging for good when peers connect, disconnect, or subscribe
   at the same time (#317).
 - Keep a peer that reconnected with the same identity when its previous connection fails
