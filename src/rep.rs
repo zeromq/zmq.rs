@@ -7,6 +7,7 @@ use crate::*;
 use crate::{SocketType, ZmqResult};
 
 use async_trait::async_trait;
+use futures::lock::Mutex as AsyncMutex;
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 
@@ -19,7 +20,7 @@ struct RepPeer {
 }
 
 struct RepSocketBackend {
-    pub(crate) peers: scc::HashMap<PeerIdentity, RepPeer>,
+    peers: Mutex<HashMap<PeerIdentity, Arc<AsyncMutex<RepPeer>>>>,
     fair_queue_inner: Arc<Mutex<QueueInner<ZmqFramedRead, PeerIdentity>>>,
     socket_monitor: Mutex<Option<mpsc::Sender<SocketEvent>>>,
     socket_options: Arc<SocketOptions>,
@@ -44,7 +45,7 @@ impl Socket for RepSocket {
     fn with_options(options: SocketOptions) -> Self {
         let mut fair_queue = FairQueue::new(true);
         let backend = Arc::new(RepSocketBackend {
-            peers: scc::HashMap::new(),
+            peers: Mutex::new(HashMap::new()),
             fair_queue_inner: fair_queue.inner(),
             socket_monitor: Mutex::new(None),
             socket_options: Arc::new(options),
@@ -86,15 +87,13 @@ impl MultiPeerBackend for RepSocketBackend {
     async fn peer_connected(self: Arc<Self>, peer_id: &PeerIdentity, io: FramedIo) {
         let (recv_queue, send_queue) = io.into_parts();
 
-        self.peers
-            .upsert_async(
-                peer_id.clone(),
-                RepPeer {
-                    _identity: peer_id.clone(),
-                    send_queue,
-                },
-            )
-            .await;
+        self.peers.lock().insert(
+            peer_id.clone(),
+            Arc::new(AsyncMutex::new(RepPeer {
+                _identity: peer_id.clone(),
+                send_queue,
+            })),
+        );
         self.fair_queue_inner
             .lock()
             .insert(peer_id.clone(), recv_queue);
@@ -104,7 +103,7 @@ impl MultiPeerBackend for RepSocketBackend {
         if let Some(monitor) = self.monitor().lock().as_mut() {
             let _ = monitor.try_send(SocketEvent::Disconnected(peer_id.clone()));
         }
-        self.peers.remove_sync(peer_id);
+        self.peers.lock().remove(peer_id);
     }
 }
 
@@ -118,7 +117,7 @@ impl SocketBackend for RepSocketBackend {
     }
 
     fn shutdown(&self) {
-        self.peers.clear_sync();
+        self.peers.lock().clear();
     }
 
     fn monitor(&self) -> &Mutex<Option<mpsc::Sender<SocketEvent>>> {
@@ -131,10 +130,12 @@ impl SocketSend for RepSocket {
     async fn send(&mut self, mut message: ZmqMessage) -> ZmqResult<()> {
         match self.current_request.take() {
             Some(peer_id) => {
-                if let Some(mut peer) = self.backend.peers.get_async(&peer_id).await {
+                let peer = self.backend.peers.lock().get(&peer_id).cloned();
+                if let Some(peer) = peer {
                     if let Some(envelope) = self.envelope.take() {
                         message.prepend(&envelope);
                     }
+                    let mut peer = peer.lock().await;
                     peer.send_queue.send(Message::Message(message)).await?;
                     Ok(())
                 } else {

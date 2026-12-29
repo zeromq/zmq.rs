@@ -61,6 +61,13 @@ pub async fn sleep(duration: std::time::Duration) {
     ::async_dispatcher::sleep(duration).await;
 }
 
+pub async fn yield_now() {
+    #[cfg(feature = "tokio-runtime")]
+    ::tokio::task::yield_now().await;
+    #[cfg(any(feature = "async-std-runtime", feature = "async-dispatcher-runtime"))]
+    ::async_std::task::yield_now().await;
+}
+
 pub async fn timeout<F, T>(
     duration: std::time::Duration,
     f: F,

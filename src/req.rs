@@ -9,13 +9,14 @@ use crate::{SocketType, ZmqResult};
 use async_trait::async_trait;
 use bytes::Bytes;
 use crossbeam_queue::SegQueue;
+use futures::lock::Mutex as AsyncMutex;
 use futures::{SinkExt, StreamExt};
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 struct ReqSocketBackend {
-    pub(crate) peers: scc::HashMap<PeerIdentity, Peer>,
+    peers: Mutex<HashMap<PeerIdentity, Arc<AsyncMutex<Peer>>>>,
     pub(crate) round_robin: SegQueue<PeerIdentity>,
     socket_monitor: Mutex<Option<mpsc::Sender<SocketEvent>>>,
     socket_options: Arc<SocketOptions>,
@@ -57,9 +58,11 @@ impl SocketSend for ReqSocket {
                     })
                 }
             };
-            if let Some(mut peer) = self.backend.peers.get_async(&next_peer_id).await {
+            let peer = self.backend.peers.lock().get(&next_peer_id).cloned();
+            if let Some(peer) = peer {
                 self.backend.round_robin.push(next_peer_id.clone());
                 message.push_front(Bytes::new());
+                let mut peer = peer.lock().await;
                 peer.send_queue.send(Message::Message(message)).await?;
                 self.current_request = Some(next_peer_id);
                 return Ok(());
@@ -76,12 +79,13 @@ impl SocketRecv for ReqSocket {
             None => return Err(ZmqError::Other("Unable to recv. No request in progress")),
         };
 
-        let Some(mut peer) = self.backend.peers.get_async(&peer_id).await else {
+        let Some(peer) = self.backend.peers.lock().get(&peer_id).cloned() else {
             self.current_request = None;
             return Err(ZmqError::Other("Server disconnected"));
         };
 
-        let result = match peer.recv_queue.next().await {
+        let received = peer.lock().await.recv_queue.next().await;
+        let result = match received {
             Some(Ok(Message::Message(mut m))) => {
                 if m.len() < 2 {
                     Err(ZmqError::Other("Invalid message format: too few frames"))
@@ -109,7 +113,7 @@ impl Socket for ReqSocket {
     fn with_options(options: SocketOptions) -> Self {
         Self {
             backend: Arc::new(ReqSocketBackend {
-                peers: scc::HashMap::new(),
+                peers: Mutex::new(HashMap::new()),
                 round_robin: SegQueue::new(),
                 socket_monitor: Mutex::new(None),
                 socket_options: Arc::new(options),
@@ -138,21 +142,19 @@ impl Socket for ReqSocket {
 impl MultiPeerBackend for ReqSocketBackend {
     async fn peer_connected(self: Arc<Self>, peer_id: &PeerIdentity, io: FramedIo) {
         let (recv_queue, send_queue) = io.into_parts();
-        self.peers
-            .upsert_async(
-                peer_id.clone(),
-                Peer {
-                    _identity: peer_id.clone(),
-                    send_queue,
-                    recv_queue,
-                },
-            )
-            .await;
+        self.peers.lock().insert(
+            peer_id.clone(),
+            Arc::new(AsyncMutex::new(Peer {
+                _identity: peer_id.clone(),
+                send_queue,
+                recv_queue,
+            })),
+        );
         self.round_robin.push(peer_id.clone());
     }
 
     fn peer_disconnected(&self, peer_id: &PeerIdentity) {
-        self.peers.remove_sync(peer_id);
+        self.peers.lock().remove(peer_id);
     }
 }
 
@@ -166,7 +168,7 @@ impl SocketBackend for ReqSocketBackend {
     }
 
     fn shutdown(&self) {
-        self.peers.clear_sync();
+        self.peers.lock().clear();
     }
 
     fn monitor(&self) -> &Mutex<Option<mpsc::Sender<SocketEvent>>> {

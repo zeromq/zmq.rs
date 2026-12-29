@@ -36,7 +36,7 @@ pub mod __bench {
     //! DO NOT USE! PRIVATE IMPLEMENTATION, EXPOSED ONLY FOR BENCHMARKS.
     pub use super::codec::{CodecError, Message, ZmqCodec, ZmqFramedRead};
 
-    use super::backend::{GenericSocketBackend, Peer};
+    use super::backend::GenericSocketBackend;
     use super::codec::ZmqFramedWrite;
     use super::r#pub::{PubSocketBackend, Subscriber};
     use super::util::PeerIdentity;
@@ -45,6 +45,7 @@ pub mod __bench {
     use futures::channel::{mpsc, oneshot};
     use futures::AsyncWrite;
     use parking_lot::Mutex;
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
@@ -69,11 +70,7 @@ pub mod __bench {
                     .parse()
                     .expect("valid peer identity");
                 let (send_queue, recv_queue) = mpsc::channel(queue_capacity);
-                backend
-                    .peers
-                    .upsert_async(peer_id.clone(), Peer { send_queue })
-                    .await;
-                backend.round_robin.push(peer_id);
+                backend.insert_peer(peer_id, send_queue);
                 receivers.push(recv_queue);
             }
 
@@ -107,7 +104,7 @@ pub mod __bench {
             subscriptions: Vec<Vec<u8>>,
         ) -> Self {
             let backend = Arc::new(PubSocketBackend {
-                subscribers: scc::HashMap::new(),
+                subscribers: Mutex::new(HashMap::new()),
                 subscriber_count: AtomicUsize::new(0),
                 socket_monitor: Mutex::new(None),
                 socket_options: Arc::new(SocketOptions::default()),
@@ -120,17 +117,14 @@ pub mod __bench {
                     .expect("valid peer identity");
                 let (send_queue, recv_queue) = mpsc::channel(1024);
                 let (stop_sender, _stop_receiver) = oneshot::channel();
-                backend
-                    .subscribers
-                    .upsert_async(
-                        peer_id,
-                        Subscriber {
-                            subscriptions: subscriptions.clone(),
-                            send_queue,
-                            _subscription_coro_stop: stop_sender,
-                        },
-                    )
-                    .await;
+                backend.subscribers.lock().insert(
+                    peer_id,
+                    Subscriber {
+                        subscriptions: subscriptions.clone(),
+                        send_queue,
+                        _subscription_coro_stop: stop_sender,
+                    },
+                );
                 backend
                     .subscriber_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -141,7 +135,7 @@ pub mod __bench {
         }
 
         pub async fn fanout_message(&self, message: ZmqMessage) {
-            self.backend.fanout_message(message).await;
+            self.backend.fanout_message(&message);
         }
 
         pub fn drain_ready(&mut self) -> usize {

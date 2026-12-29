@@ -22,6 +22,15 @@ All notable changes to this project will be documented in this file.
   place, also after a reconnect and behind an XSUB/XPUB proxy.
 - XPUB reports only the first subscribe and the last unsubscribe for a prefix, and
   reports an unsubscribe when the last subscribed peer disconnects.
+- Fix sockets of every type hanging for good when peers connect, disconnect, or subscribe
+  at the same time (#317).
+- Keep a peer that reconnected with the same identity when its previous connection fails
+  late. Affects DEALER, ROUTER, PUSH, and PULL.
+- Do not deliver messages whose `send` was cancelled while waiting for a full peer queue.
+- Let other tasks run while a PUB socket publishes without pause.
+
+### Removed
+- The `scc` dependency.
 
 ## [0.7.0] - 2026-10-27
 
