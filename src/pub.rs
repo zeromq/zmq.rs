@@ -20,9 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const PUB_SEND_QUEUE_CAPACITY: usize = 100_000;
-/// A publisher that never pauses would otherwise keep the fanout task running and
-/// starve the tasks queued behind it on the same runtime worker.
-const FANOUT_YIELD_INTERVAL: usize = 128;
+/// On a shared worker, sustained sends can starve fanout, and fanout can starve writers.
+const PUB_YIELD_INTERVAL: usize = 128;
 type PubSendQueue = mpsc::Sender<Message>;
 
 fn subscription_matches(subscriptions: &[Vec<u8>], first_frame: &Bytes) -> bool {
@@ -112,7 +111,7 @@ fn spawn_pub_fanout_queue(backend: Arc<PubSocketBackend>) -> PubFanoutQueue {
                 while let Some(message) = worker_queue.pop() {
                     backend.fanout_message(&message);
                     fanned_out += 1;
-                    if fanned_out == FANOUT_YIELD_INTERVAL {
+                    if fanned_out == PUB_YIELD_INTERVAL {
                         fanned_out = 0;
                         async_rt::task::yield_now().await;
                     }
@@ -283,6 +282,7 @@ impl MultiPeerBackend for PubSocketBackend {
 pub struct PubSocket {
     pub(crate) backend: Arc<PubSocketBackend>,
     fanout_queue: PubFanoutQueue,
+    sends_since_yield: usize,
     binds: HashMap<Endpoint, AcceptStopHandle>,
 }
 
@@ -295,6 +295,13 @@ impl Drop for PubSocket {
 #[async_trait]
 impl SocketSend for PubSocket {
     async fn send(&mut self, message: ZmqMessage) -> ZmqResult<()> {
+        // Yield before enqueueing so a cancelled send cannot publish its message.
+        self.sends_since_yield += 1;
+        if self.sends_since_yield == PUB_YIELD_INTERVAL {
+            self.sends_since_yield = 0;
+            async_rt::task::yield_now().await;
+        }
+
         if message.get(0).is_none() {
             return Ok(());
         }
@@ -323,6 +330,7 @@ impl Socket for PubSocket {
         Self {
             backend,
             fanout_queue,
+            sends_since_yield: 0,
             binds: HashMap::new(),
         }
     }
@@ -450,7 +458,7 @@ mod tests {
     #[async_rt::test]
     async fn test_fanout_lets_other_tasks_run_before_a_long_queue_is_drained() {
         let fanout_queue = spawn_pub_fanout_queue(Arc::new(test_backend()));
-        for _ in 0..2 * FANOUT_YIELD_INTERVAL {
+        for _ in 0..2 * PUB_YIELD_INTERVAL {
             fanout_queue
                 .publish(ZmqMessage::from("payload"))
                 .expect("publish");
@@ -458,7 +466,22 @@ mod tests {
 
         async_rt::task::yield_now().await;
 
-        assert_eq!(fanout_queue.queue.len(), FANOUT_YIELD_INTERVAL);
+        assert_eq!(fanout_queue.queue.len(), PUB_YIELD_INTERVAL);
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    #[async_rt::test]
+    async fn test_sustained_sends_let_fanout_reach_a_subscriber() {
+        let mut socket = PubSocket::new();
+        let (sender, mut receiver) = mpsc::channel(1);
+        insert_test_subscriber(&socket.backend, PeerIdentity::new(), vec![vec![]], sender);
+
+        for _ in 0..2 * PUB_YIELD_INTERVAL {
+            socket.send(ZmqMessage::from("payload")).await.unwrap();
+        }
+
+        // Waiting here would let the fanout task catch up after the send loop.
+        receiver.try_recv().expect("no delivery during sends");
     }
 
     #[async_rt::test]
