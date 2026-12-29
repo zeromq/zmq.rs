@@ -374,9 +374,11 @@ impl SocketOptions {
     /// Recovery leaves twice the next power of two above the observed read size,
     /// with a floor of twice `initial_size`, capped at the current chunk size.
     /// Frames larger than twice `max_size` reserve one maximum chunk of headroom
-    /// to avoid growing shared storage at the frame boundary. This reduces allocation and
-    /// initialization traffic for bursty inputs, but can increase the capacity
-    /// retained by a single large message. It is not a message-size or memory limit.
+    /// to avoid growing shared storage at the frame boundary. After `short_reads`
+    /// consecutive positive reads without that demand, the reader releases its
+    /// reference to the oversized storage before the next such read. This also
+    /// covers full reads of coalesced small frames. These settings do not limit
+    /// message size or total memory.
     /// Set these values before constructing the socket; they affect receive I/O only.
     /// Recovery is always enabled. Counts refer to transport reads, not packets or messages.
     ///

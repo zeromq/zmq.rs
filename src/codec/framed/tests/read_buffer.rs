@@ -287,3 +287,65 @@ fn read_buffer_shares_configuration_but_keeps_connection_state_independent() {
     assert_eq!(first.short_reads, 1);
     assert_eq!(second.short_reads, 0);
 }
+
+#[async_rt::test]
+async fn read_buffer_releases_large_storage_after_small_frames() {
+    let large = vec![7; 8 * MAX_READ_CHUNK_SIZE];
+    let small = [3; 200];
+    let mut frames = vec![large.as_slice()];
+    frames.extend(std::iter::repeat_n(small.as_slice(), 2000));
+    let mut reader = ZmqFramedRead::new(
+        Box::new(Cursor::new(encoded_stream(&frames))),
+        Arc::new(SocketOptions::default()),
+    );
+    assert!(matches!(
+        reader.next().await,
+        Some(Ok(Message::Greeting(_)))
+    ));
+    for frame in frames {
+        let Message::Message(message) = reader.next().await.unwrap().unwrap() else {
+            panic!("expected message");
+        };
+        assert_eq!(message.get(0).unwrap().as_ref(), frame);
+    }
+    // A small tail can still pin the entire allocation after split_to.
+    reader.buffer.reserve(large.len() / 2);
+    assert!(reader.buffer.capacity() < large.len());
+}
+
+#[async_rt::test]
+async fn read_buffer_releases_large_storage_preserving_partial_input() {
+    let large = vec![7; 32 * 1024];
+    let input = encoded_stream(&[&large, b"a", b"b", b"last"]);
+    let large_end = 64 + 9 + large.len();
+    let source = BoundaryReader {
+        input: Cursor::new(input),
+        // Fragment the large frame, then read "a", then "b" and the start of "last".
+        boundaries: (1024..large_end)
+            .step_by(1024)
+            .chain([large_end, large_end + 3, large_end + 9])
+            .collect(),
+        pending_at_boundary: true,
+        requested_sizes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut options = SocketOptions::default();
+    options.read_buffer(128, 4096, 2);
+    let mut reader = ZmqFramedRead::new(Box::new(source), Arc::new(options));
+    assert!(matches!(
+        reader.next().await,
+        Some(Ok(Message::Greeting(_)))
+    ));
+    let Message::Message(retained) = reader.next().await.unwrap().unwrap() else {
+        panic!("expected large message");
+    };
+    let retained = retained.get(0).unwrap();
+    for frame in [b"a".as_slice(), b"b", b"last"] {
+        let Message::Message(message) = reader.next().await.unwrap().unwrap() else {
+            panic!("expected small message");
+        };
+        assert_eq!(message.get(0).unwrap().as_ref(), frame);
+        drop(message);
+        assert_eq!(retained.is_unique(), frame == b"last");
+    }
+    assert_eq!(retained.as_ref(), large);
+}

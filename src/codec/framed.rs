@@ -37,6 +37,7 @@ pub struct ZmqFramedRead {
     // Configuration is shared; adaptation state belongs to this connection.
     options: Arc<SocketOptions>,
     short_reads: usize,
+    reads_since_large_frame: Option<usize>,
 }
 
 impl ZmqFramedRead {
@@ -49,6 +50,7 @@ impl ZmqFramedRead {
             read_chunk_size: options.read_buffer_initial_size,
             options,
             short_reads: 0,
+            reads_since_large_frame: None,
         }
     }
 
@@ -63,6 +65,18 @@ impl ZmqFramedRead {
             .max(min_read_size)
             .min(self.options.read_buffer_max_size);
 
+        // split_to can leave just one chunk visible while pinning a large frame.
+        // Wait until decode has drained complete frames, then copy only the prefix.
+        let large_frame = self.codec.needs_read_headroom();
+        if !large_frame
+            && self.reads_since_large_frame == Some(self.options.read_buffer_short_reads)
+        {
+            let mut buffer = BytesMut::with_capacity(start + read_size);
+            buffer.extend_from_slice(&self.buffer[..start]);
+            self.buffer = buffer;
+            self.reads_since_large_frame = None;
+        }
+
         // futures::AsyncRead requires an initialized &mut [u8]. Grow BytesMut
         // first, then trim back to the actual read length so the read path does
         // not need a scratch buffer and a second data copy.
@@ -75,13 +89,22 @@ impl ZmqFramedRead {
         match Pin::new(&mut self.inner).poll_read(cx, &mut self.buffer[start..]) {
             Poll::Ready(Ok(bytes_read)) => {
                 self.buffer.truncate(start + bytes_read);
+                if bytes_read == 0 {
+                    return Poll::Ready(Ok(0));
+                }
+                // Small frames can fill entire reads when they arrive together.
+                if large_frame {
+                    self.reads_since_large_frame = Some(0);
+                } else if let Some(count) = &mut self.reads_since_large_frame {
+                    *count += 1;
+                }
                 if bytes_read >= read_size
                     && self.read_chunk_size < self.options.read_buffer_max_size
                 {
                     self.read_chunk_size =
                         (self.read_chunk_size * 2).min(self.options.read_buffer_max_size);
                 }
-                if bytes_read > 0 && bytes_read < self.read_chunk_size / 2 {
+                if bytes_read < self.read_chunk_size / 2 {
                     self.short_reads += 1;
                     if self.short_reads == self.options.read_buffer_short_reads {
                         // Confirm short reads before shrinking: an isolated burst tail
@@ -92,7 +115,7 @@ impl ZmqFramedRead {
                             .min(self.read_chunk_size);
                         self.short_reads = 0;
                     }
-                } else if bytes_read > 0 {
+                } else {
                     self.short_reads = 0;
                 }
                 Poll::Ready(Ok(bytes_read))
