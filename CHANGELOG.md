@@ -4,17 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
 ### Added
-- Configurable timeout for handshakes from accepted peers, defaulting to 30 seconds.
+- Configurable timeout for handshakes from accepted peers, defaulting to 30 seconds (#313).
+
+### Changed
+- Keep read buffers initialized while a read is pending instead of zeroing them again (#303).
 
 ### Fixed
-- Back off after transport accept errors instead of immediately retrying in a busy loop.
 - Fix sockets of every type hanging for good when peers connect, disconnect, or subscribe
-  at the same time (#317).
+  at the same time (#317, #319).
+- Keep the queue of a slow PUB subscriber bounded, so that new messages are dropped once it
+  is full (#300).
+- Let other tasks run while a PUB socket publishes without pause.
+- Keep reconnecting SUB and XSUB sockets when resending their subscriptions fails (#314).
 - Keep a peer that reconnected with the same identity when its previous connection fails
   late. Affects DEALER, ROUTER, PUSH, and PULL.
 - Do not deliver messages whose `send` was cancelled while waiting for a full peer queue.
-- Let other tasks run while a PUB socket publishes without pause.
+- Back off after transport accept errors instead of immediately retrying in a busy loop (#313).
 
 ### Removed
 - The `scc` dependency.
