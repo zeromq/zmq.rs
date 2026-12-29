@@ -49,6 +49,10 @@ impl ZmqCodec {
         }
     }
 
+    pub(super) fn needs_read_headroom(&self) -> bool {
+        self.waiting_for > 2 * self.max_read_chunk_size
+    }
+
     /// Returns the minimum additional bytes needed before decode can progress.
     pub(crate) fn bytes_needed(&self, buffered_len: usize) -> usize {
         self.waiting_for.saturating_sub(buffered_len)
@@ -76,7 +80,7 @@ impl Decoder for ZmqCodec {
                 // almost-complete frame copy its body when reserve detaches it from
                 // a retained predecessor. Limit headroom to frames spanning more
                 // than two chunks, where it adds less than half the body size.
-                let reserve_to = if self.waiting_for > 2 * self.max_read_chunk_size {
+                let reserve_to = if self.needs_read_headroom() {
                     // Frame lengths are validated with this headroom before entering Frame.
                     self.waiting_for + self.max_read_chunk_size
                 } else {
