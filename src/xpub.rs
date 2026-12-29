@@ -31,9 +31,6 @@ pub(crate) struct XPubSubscriber {
 
 pub(crate) struct XPubSocketBackend {
     subscribers: Mutex<HashMap<PeerIdentity, XPubSubscriber>>,
-    /// How many peers are subscribed to each prefix. The application is told
-    /// about the first subscribe and the last unsubscribe only.
-    subscription_counts: Mutex<HashMap<Vec<u8>, usize>>,
     notifications: mpsc::UnboundedSender<ZmqMessage>,
     fair_queue_inner: Arc<Mutex<QueueInner<ZmqFramedRead, PeerIdentity>>>,
     socket_monitor: Mutex<Option<mpsc::Sender<SocketEvent>>>,
@@ -41,39 +38,7 @@ pub(crate) struct XPubSocketBackend {
 }
 
 impl XPubSocketBackend {
-    /// Record that one more peer is subscribed to `prefix`.
-    fn count_subscribe(&self, prefix: &[u8]) {
-        let mut counts = self.subscription_counts.lock();
-        let count = counts.entry(prefix.to_vec()).or_insert(0);
-        *count += 1;
-        if *count == 1 {
-            self.notify(prefix, SubscriptionMessageType::Subscribe);
-        }
-    }
-
-    /// Record that one peer is no longer subscribed to `prefix`.
-    fn count_unsubscribe(&self, prefix: &[u8]) {
-        let mut counts = self.subscription_counts.lock();
-        if let Some(count) = counts.get_mut(prefix) {
-            *count -= 1;
-            if *count == 0 {
-                counts.remove(prefix);
-                self.notify(prefix, SubscriptionMessageType::Unsubscribe);
-            }
-        }
-    }
-
-    /// Queue a subscription change for the application. Must be called with
-    /// `subscription_counts` locked, so that changes are queued in order.
-    fn notify(&self, prefix: &[u8], msg_type: SubscriptionMessageType) {
-        let message = SubSocketBackend::create_subs_message(prefix, msg_type);
-        // This only fails once the socket is dropped.
-        let _ = self.notifications.unbounded_send(message);
-    }
-
-    /// Apply a subscription message from a peer.
-    ///
-    /// Returns the message if it is an application message instead.
+    /// Forward application messages and subscription changes for this peer.
     fn message_received(&self, peer_id: &PeerIdentity, message: ZmqMessage) -> Option<ZmqMessage> {
         let Some((msg_type, prefix)) = SubSocketBackend::parse_subscription_message(&message)
         else {
@@ -87,21 +52,22 @@ impl XPubSocketBackend {
         match (msg_type, index) {
             (SubscriptionMessageType::Subscribe, Err(index)) => {
                 entry.subscriptions.insert(index, prefix.to_vec());
-                self.count_subscribe(prefix);
             }
             (SubscriptionMessageType::Unsubscribe, Ok(index)) => {
                 entry.subscriptions.remove(index);
-                self.count_unsubscribe(prefix);
             }
             // A duplicate, or an unsubscribe without a subscription.
-            _ => {}
+            _ => return None,
         }
-        None
+        Some(message)
     }
 
     fn subscriber_removed(&self, subscriber: &XPubSubscriber) {
         for prefix in &subscriber.subscriptions {
-            self.count_unsubscribe(prefix);
+            let message =
+                SubSocketBackend::create_subs_message(prefix, SubscriptionMessageType::Unsubscribe);
+            // This only fails once the socket is dropped.
+            let _ = self.notifications.unbounded_send(message);
         }
     }
 }
@@ -155,6 +121,12 @@ impl MultiPeerBackend for XPubSocketBackend {
     }
 }
 
+/// An extended publisher that reports subscription changes per peer and prefix.
+///
+/// [`SocketRecv::recv`] reports a subscription once per peer, even when other
+/// peers already subscribe to the same prefix. When a peer disconnects, it
+/// reports an unsubscribe for each prefix still held by that peer.
+/// To track the last unsubscribe, count subscriptions per prefix.
 pub struct XPubSocket {
     pub(crate) backend: Arc<XPubSocketBackend>,
     fair_queue: FairQueue<ZmqFramedRead, PeerIdentity>,
@@ -225,8 +197,6 @@ impl SocketRecv for XPubSocket {
             };
             match received {
                 Some((peer_id, Ok(Message::Message(message)))) => {
-                    // A subscription message comes back as a notification if
-                    // the application has to know about it.
                     if let Some(message) = self.backend.message_received(&peer_id, message) {
                         return Ok(message);
                     }
@@ -255,7 +225,6 @@ impl Socket for XPubSocket {
         let (notification_sender, notifications) = mpsc::unbounded();
         let backend = Arc::new(XPubSocketBackend {
             subscribers: Mutex::new(HashMap::new()),
-            subscription_counts: Mutex::new(HashMap::new()),
             notifications: notification_sender,
             fair_queue_inner: fair_queue.inner(),
             socket_monitor: Mutex::new(None),

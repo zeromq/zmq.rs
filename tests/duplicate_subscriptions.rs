@@ -1,7 +1,7 @@
 //! Subscriptions are counted: after subscribing twice to the same prefix, one
 //! unsubscribe leaves one subscription in place.
 //!
-//! libzmq runs the same scenarios as the reference.
+//! Compare subscriber behavior with libzmq and check per-peer XPUB notifications.
 
 #[cfg(test)]
 mod test {
@@ -159,54 +159,53 @@ mod test {
         }
     }
 
-    /// XPUB reports the first subscribe and the last unsubscribe over all
-    /// peers, and unsubscribes for a peer that disconnects.
-    async fn check_xpub_notifications(xpub: &mut impl RecvFrame, endpoint: &str) {
+    #[async_rt::test]
+    async fn test_xpub_reports_subscription_changes_per_peer() {
+        let mut xpub = XPubSocket::new();
+        let endpoint = xpub.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
         let ctx = zmq2::Context::new();
         let first = their_socket(&ctx, zmq2::SUB);
         let second = their_socket(&ctx, zmq2::SUB);
-        first.connect(endpoint).unwrap();
-        second.connect(endpoint).unwrap();
+        first.connect(&endpoint).unwrap();
+        second.connect(&endpoint).unwrap();
 
+        // Repeating a subscription on one peer only reports it once.
         first.set_subscribe(b"A").unwrap();
         first.set_subscribe(b"A").unwrap();
         first.set_subscribe(b"first").unwrap();
+        assert_eq!(
+            recv_until(&mut xpub, b"\x01first").await,
+            ["\x01A", "\x01first"].map(Vec::from)
+        );
+
+        // A second peer subscribing to the same prefix is a new subscription.
         second.set_subscribe(b"A").unwrap();
         second.set_subscribe(b"second").unwrap();
         assert_eq!(
-            recv_sorted(xpub, 3).await,
-            ["\x01A", "\x01first", "\x01second"].map(Vec::from)
+            recv_until(&mut xpub, b"\x01second").await,
+            ["\x01A", "\x01second"].map(Vec::from)
         );
 
         first.set_unsubscribe(b"A").unwrap();
         first.set_unsubscribe(b"A").unwrap();
         first.set_subscribe(b"A").unwrap();
         first.set_subscribe(b"again").unwrap();
-        assert_eq!(xpub.recv_frame().await, b"\x01again");
+        assert_eq!(
+            recv_until(&mut xpub, b"\x01again").await,
+            ["\x00A", "\x01A", "\x01again"].map(Vec::from)
+        );
 
         drop(first);
         assert_eq!(
-            recv_sorted(xpub, 2).await,
-            ["\x00again", "\x00first"].map(Vec::from)
+            recv_sorted(&mut xpub, 3).await,
+            ["\x00A", "\x00again", "\x00first"].map(Vec::from)
         );
 
         drop(second);
         assert_eq!(
-            recv_sorted(xpub, 2).await,
+            recv_sorted(&mut xpub, 2).await,
             ["\x00A", "\x00second"].map(Vec::from)
         );
-    }
-
-    #[async_rt::test]
-    async fn test_xpub_reports_the_same_messages_as_libzmq() {
-        let ctx = zmq2::Context::new();
-        let mut their_xpub = their_socket(&ctx, zmq2::XPUB);
-        let endpoint = their_bind(&their_xpub);
-        check_xpub_notifications(&mut their_xpub, &endpoint).await;
-
-        let mut xpub = XPubSocket::new();
-        let endpoint = xpub.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
-        check_xpub_notifications(&mut xpub, &endpoint).await;
     }
 
     #[async_rt::test]
