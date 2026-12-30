@@ -282,6 +282,7 @@ impl MultiPeerBackend for PubSocketBackend {
 pub struct PubSocket {
     pub(crate) backend: Arc<PubSocketBackend>,
     fanout_queue: PubFanoutQueue,
+    #[cfg(not(feature = "tokio-runtime"))]
     sends_since_yield: usize,
     binds: HashMap<Endpoint, AcceptStopHandle>,
 }
@@ -296,10 +297,15 @@ impl Drop for PubSocket {
 impl SocketSend for PubSocket {
     async fn send(&mut self, message: ZmqMessage) -> ZmqResult<()> {
         // Yield before enqueueing so a cancelled send cannot publish its message.
-        self.sends_since_yield += 1;
-        if self.sends_since_yield == PUB_YIELD_INTERVAL {
-            self.sends_since_yield = 0;
-            async_rt::task::yield_now().await;
+        #[cfg(feature = "tokio-runtime")]
+        tokio::task::coop::consume_budget().await;
+        #[cfg(not(feature = "tokio-runtime"))]
+        {
+            self.sends_since_yield += 1;
+            if self.sends_since_yield == PUB_YIELD_INTERVAL {
+                self.sends_since_yield = 0;
+                async_rt::task::yield_now().await;
+            }
         }
 
         if message.get(0).is_none() {
@@ -330,6 +336,7 @@ impl Socket for PubSocket {
         Self {
             backend,
             fanout_queue,
+            #[cfg(not(feature = "tokio-runtime"))]
             sends_since_yield: 0,
             binds: HashMap::new(),
         }
@@ -476,12 +483,29 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         insert_test_subscriber(&socket.backend, PeerIdentity::new(), vec![vec![]], sender);
 
-        for _ in 0..2 * PUB_YIELD_INTERVAL {
+        for _ in 0..1024 {
             socket.send(ZmqMessage::from("payload")).await.unwrap();
         }
 
         // Waiting here would let the fanout task catch up after the send loop.
         receiver.try_recv().expect("no delivery during sends");
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    #[async_rt::test]
+    async fn test_paced_sends_do_not_yield_again() {
+        let mut socket = PubSocket::new();
+        let (sender, _receiver) = mpsc::channel(1024);
+        insert_test_subscriber(&socket.backend, PeerIdentity::new(), vec![vec![]], sender);
+
+        for _ in 0..1024 {
+            async_rt::task::yield_now().await;
+            socket
+                .send(ZmqMessage::from("payload"))
+                .now_or_never()
+                .expect("send yielded with a fresh task budget")
+                .unwrap();
+        }
     }
 
     #[async_rt::test]

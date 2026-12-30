@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
   late. Affects DEALER, ROUTER, PUSH, and PULL.
 - Do not deliver messages whose `send` was cancelled while waiting for a full peer queue.
 - Let other tasks run while a PUB socket publishes without pause.
+- Fix PUB subscribers receiving nothing until a tight send loop ends on a shared worker (#311).
 
 ### Removed
 - The `scc` dependency.
